@@ -93,8 +93,8 @@ jobs:
       matrix:
         # The oldest available hosted runners keep the glibc and macOS floors as low as possible.
         include:
-        - { rid: linux-x64,   runner: ubuntu-22.04,     lib: libzstd.so, glibc: '2.35' }
-        - { rid: linux-arm64, runner: ubuntu-22.04-arm, lib: libzstd.so, glibc: '2.35' }
+        - { rid: linux-x64,   runner: ubuntu-22.04,     lib: libzstd.so, glibc: '2.34' }
+        - { rid: linux-arm64, runner: ubuntu-22.04-arm, lib: libzstd.so, glibc: '2.34' }
         - { rid: osx-x64,     runner: macos-15-intel,   lib: libzstd.dylib }
         - { rid: osx-arm64,   runner: macos-15,         lib: libzstd.dylib }
         - { rid: win-x64,     runner: windows-2022,     lib: zstd.dll, msvc: x64,   triplet: x64-windows-static-crt }
