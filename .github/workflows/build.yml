@@ -1,179 +1,354 @@
 name: Build
 
-permissions: read-all
-
 on:
   push:
     tags:
     - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Upstream zstd tag to build, for example v1.6.0
+        required: true
+        type: string
+      publish:
+        description: Publish a release for this tag (the tag must already exist in this repository); leave unchecked for a dry run
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark the published release as a pre-release
+        type: boolean
+        default: true
+  schedule:
+  # Monthly dry run of the latest upstream release, so retired runners and broken toolchains show up before release day.
+  - cron: '17 5 1 * *'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: meta/zstd
 
 jobs:
 
-  Build-in-Matrix:
+  setup:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+    - name: Resolve and validate
+      id: resolve
+      env:
+        GH_TOKEN: ${{ github.token }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_PUBLISH: ${{ inputs.publish }}
+        INPUT_PRERELEASE: ${{ inputs.prerelease }}
+      run: |
+        case "$GITHUB_EVENT_NAME" in
+          push)              version=$GITHUB_REF_NAME; publish=true;           prerelease=true ;;
+          workflow_dispatch) version=$INPUT_VERSION;   publish=$INPUT_PUBLISH; prerelease=$INPUT_PRERELEASE ;;
+          schedule)          version=$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name); publish=false; prerelease=true ;;
+          *)                 echo "::error::Unsupported event $GITHUB_EVENT_NAME"; exit 1 ;;
+        esac
+        if [[ ! $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::Invalid zstd version '$version', expected vX.Y.Z"
+          exit 1
+        fi
+        if ! gh api "repos/$UPSTREAM_REPO/git/ref/tags/$version" --silent; then
+          echo "::error::$UPSTREAM_REPO has no tag $version"
+          exit 1
+        fi
+        if [[ $publish == true ]]; then
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$version" --silent; then
+            echo "::error::Tag $version doesn't exist in $GITHUB_REPOSITORY, push it first"
+            exit 1
+          fi
+          if gh release view "$version" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null 2>&1; then
+            echo "::error::Release $version already exists, delete it first if you want to rebuild it"
+            exit 1
+          fi
+        fi
+        echo "zstd **$version**, publish: $publish, prerelease: $prerelease" >> "$GITHUB_STEP_SUMMARY"
+        { echo "version=$version"; echo "publish=$publish"; echo "prerelease=$prerelease"; } >> "$GITHUB_OUTPUT"
 
+  build:
+    name: Build ${{ matrix.rid }}
+    needs: setup
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      ZSTD_REF: ${{ needs.setup.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ 'ubuntu-20.04', 'windows-2022', 'macos-12', 'macos-14' ]
-
-    runs-on: ${{ matrix.os }}
-
-    permissions:
-      contents: write
-
-    name: Build on ${{ matrix.os }}
-
+        # The oldest available hosted runners keep the glibc and macOS floors as low as possible.
+        include:
+        - { rid: linux-x64,   runner: ubuntu-22.04,     lib: libzstd.so, glibc: '2.35' }
+        - { rid: linux-arm64, runner: ubuntu-22.04-arm, lib: libzstd.so, glibc: '2.35' }
+        - { rid: osx-x64,     runner: macos-15-intel,   lib: libzstd.dylib }
+        - { rid: osx-arm64,   runner: macos-15,         lib: libzstd.dylib }
+        - { rid: win-x64,     runner: windows-2022,     lib: zstd.dll, msvc: x64,   triplet: x64-windows-static-crt }
+        - { rid: win-arm64,   runner: windows-11-arm,   lib: zstd.dll, msvc: arm64, triplet: arm64-windows-static-crt }
     steps:
 
-    - name: Clone (Linux)
-      uses: actions/checkout@v7
-      if: ${{ success() && startsWith(matrix.os, 'ubuntu') }}
+    - name: Checkout build scripts
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        repository: facebook/zstd
-        ref: refs/tags/${{ github.ref_name }}
-        clean: true
-        fetch-depth: 1
-        submodules: recursive
-        show-progress: false
         persist-credentials: false
 
-    - name: Clone (Windows)
-      uses: actions/checkout@v7
-      if: ${{ success() && startsWith(matrix.os, 'windows') }}
+    - name: Checkout zstd ${{ env.ZSTD_REF }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        clean: true
-        fetch-depth: 1
-        show-progress: false
+        repository: ${{ env.UPSTREAM_REPO }}
+        ref: refs/tags/${{ env.ZSTD_REF }}
+        path: zstd
+        # Windows builds zstd through vcpkg, so it only needs the license text from upstream.
+        sparse-checkout: ${{ runner.os == 'Windows' && '/LICENSE' || '' }}
+        sparse-checkout-cone-mode: false
         persist-credentials: false
 
-    - name: Clone (MacOS)
-      uses: actions/checkout@v7
-      if: ${{ success() && startsWith(matrix.os, 'macos') }}
-      with:
-        repository: facebook/zstd
-        ref: refs/tags/${{ github.ref_name }}
-        clean: true
-        fetch-depth: 1
-        submodules: recursive
-        show-progress: false
-        persist-credentials: false
-
-    - name: Setup Visual C++
-      if: ${{ success() && startsWith(matrix.os, 'windows') }}
-      uses: TheMrMilchmann/setup-msvc-dev@v4
-      with:
-        arch: x64
-
-    - name: Configure vcpkg (Windows)
-      if: ${{ success() && startsWith(matrix.os, 'windows') }}
-      run: |
-        echo "VCPKG_TARGET_ARCHITECTURE=x64" >> "$($env:GITHUB_ENV)"
-        echo "VCPKG_ROOT=$($env:VCPKG_INSTALLATION_ROOT)" >> "$($env:GITHUB_ENV)"
-        echo "VCPKG_CRT_LINKAGE=static" >> "$($env:GITHUB_ENV)"
-        echo "VCPKG_BUILD_TYPE=release" >> "$($env:GITHUB_ENV)"
-        echo "VCPKG_LIBRARY_LINKAGE=dynamic" >> "$($env:GITHUB_ENV)"
-        echo "VCPKG_CMAKE_SYSTEM_NAME=Windows" >> "$($env:GITHUB_ENV)"
-
-    - name: Make (Linux)
-      if: ${{ success() && startsWith(matrix.os, 'ubuntu') }}
-      run: make lib-mt
+    - name: Build (Linux)
+      if: runner.os == 'Linux'
+      working-directory: zstd
       env:
-        CFLAGS: '-Xlinker -Bsymbolic'
-        LDFLAGS: '-Xlinker -Bsymbolic'
+        # Setting CFLAGS replaces the Makefile's default -O3, so it has to be repeated here.
+        CFLAGS: -O3
+        # -z relro -z now: full RELRO, so the GOT is read-only after loading.
+        LDFLAGS: -Wl,-Bsymbolic -Wl,-z,relro,-z,now
+        GLIBC_FLOOR: ${{ matrix.glibc }}
+        RID: ${{ matrix.rid }}
+      run: |
+        make -C lib -j"$(nproc)" libzstd
+        mkdir -p ../out
+        cp lib/libzstd.so LICENSE ../out/
+        cd ../out
+        file libzstd.so
+        readelf -d libzstd.so | grep -E 'SONAME|FLAGS'
+        if ! readelf -d libzstd.so | grep -q BIND_NOW; then
+          echo "::error::libzstd.so isn't linked with -z now"
+          exit 1
+        fi
+        if ! readelf -lW libzstd.so | grep -q GNU_RELRO; then
+          echo "::error::libzstd.so has no RELRO segment"
+          exit 1
+        fi
+        glibc=$(objdump -T libzstd.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)
+        echo "$RID: requires $glibc" | tee -a "$GITHUB_STEP_SUMMARY"
+        if [[ $(printf '%s\n' "${glibc#GLIBC_}" "$GLIBC_FLOOR" | sort -V | tail -n1) != "$GLIBC_FLOOR" ]]; then
+          echo "::error::libzstd.so requires $glibc, which is newer than the documented floor (glibc $GLIBC_FLOOR)"
+          exit 1
+        fi
 
-    - name: Make (MacOS)
-      if: ${{ success() && startsWith(matrix.os, 'macos') }}
-      run: make lib-mt
+    - name: Build (macOS)
+      if: runner.os == 'macOS'
+      working-directory: zstd
+      env:
+        CFLAGS: -O3
+        RID: ${{ matrix.rid }}
+      run: |
+        make -C lib -j"$(sysctl -n hw.ncpu)" libzstd
+        mkdir -p ../out
+        cp lib/libzstd.dylib LICENSE ../out/
+        cd ../out
+        # The Makefile sets an absolute /usr/local/lib install name. Make it relocatable.
+        install_name_tool -id @rpath/libzstd.dylib libzstd.dylib
+        # install_name_tool invalidates the ad-hoc signature, and arm64 macOS won't load unsigned code.
+        codesign --force --sign - libzstd.dylib
+        codesign --verify --verbose libzstd.dylib
+        file libzstd.dylib
+        otool -D libzstd.dylib
+        otool -l libzstd.dylib | grep -A4 LC_BUILD_VERSION
+        minos=$(otool -l libzstd.dylib | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')
+        echo "$RID: requires macOS $minos" | tee -a "$GITHUB_STEP_SUMMARY"
 
-    - name: CMake (Windows)
-      if: ${{ success() && startsWith(matrix.os, 'windows') }}
-      uses: threeal/cmake-action@v2
+    - name: Set up MSVC
+      if: runner.os == 'Windows'
+      uses: TheMrMilchmann/setup-msvc-dev@b01428496a7be6ea8716337c299ffccc9fadc0c8 # v4.1.1
       with:
-        generator: Ninja
-        c-compiler: cl
-        cxx-compiler: cl
-        args: |
-          --preset=vcpkg
-        options: |
-          CMAKE_BUILD_TYPE=Release
-          CMAKE_MAKE_PROGRAM=ninja
+        arch: ${{ matrix.msvc }}
 
-    - name: Upload (Linux)
-      if: ${{ success() && startsWith(matrix.os, 'ubuntu') }}
-      uses: actions/upload-artifact@v7
-      with:
-        name: 'libs-linux-${{ github.ref_name }}'
-        path: 'lib/**/*.so*'
+    - name: Build (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        TRIPLET: ${{ matrix.triplet }}
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
 
-    - name: Upload (Windows)
-      if: ${{ success() && startsWith(matrix.os, 'windows') }}
-      uses: actions/upload-artifact@v7
-      with:
-        name: 'libs-windows-${{ github.ref_name }}'
-        path: '**/*.dll'
+        # Pin the vcpkg port to the tagged version (its newest port-version), not to whatever the baseline has.
+        $version = $env:ZSTD_REF.Substring(1)
+        $db = Invoke-RestMethod 'https://raw.githubusercontent.com/microsoft/vcpkg/master/versions/z-/zstd.json'
+        $port = $db.versions | Where-Object version -EQ $version | Sort-Object port-version -Descending | Select-Object -First 1
+        if (-not $port) {
+          Write-Output "::error::vcpkg has no zstd $version port yet. Wait for it to catch up, then run this workflow again."
+          exit 1
+        }
+        $manifest = Get-Content vcpkg.json -Raw | ConvertFrom-Json
+        $manifest | Add-Member overrides @([ordered]@{ name = 'zstd'; version = $version; 'port-version' = $port.'port-version' }) -Force
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content vcpkg.json
+        Get-Content vcpkg.json
 
-    - name: Upload (MacOS 12 x64)
-      if: ${{ success() && startsWith(matrix.os, 'macos-12') }}
-      uses: actions/upload-artifact@v7
-      with:
-        name: 'libs-macos-x64-${{ github.ref_name }}'
-        path: '**/libzstd.dylib'
+        cmake --preset vcpkg -DCMAKE_BUILD_TYPE=Release "-DVCPKG_TARGET_TRIPLET=$env:TRIPLET"
+        cmake --build build
+        ./build/ZstdCMake.exe
 
-    - name: Upload (MacOS 13 ARM64)
-      if: ${{ success() && startsWith(matrix.os, 'macos-14') }}
-      uses: actions/upload-artifact@v7
-      with:
-        name: 'libs-macos-arm64-${{ github.ref_name }}'
-        path: '**/libzstd.dylib'
+        $bin = "build/vcpkg_installed/$env:TRIPLET/bin"
+        New-Item -ItemType Directory -Force out | Out-Null
+        Copy-Item "$bin/zstd.dll", "$bin/zstd.pdb", zstd/LICENSE out
 
-    - name: Release (Linux)
-      if: ${{ success() && startsWith(matrix.os, 'ubuntu') }}
-      uses: softprops/action-gh-release@v3
-      with:
-        files: '**/libzstd.so'
-        prerelease: true
-        name: zstd-linux-x64-${{ github.ref_name }}
-        tag_name: ${{ github.ref_name }}
-        fail_on_unmatched_files: true
-        token: ${{ secrets.RELEASER_TOKEN }}
-        body: |
-          Shared libraries of Zstandard ${{ github.ref_name }} for Linux x64
+        # A dynamic CRT dependency means users would need the VC++ redistributable.
+        $deps = (dumpbin /nologo /dependents out/zstd.dll) -join "`n"
+        $deps
+        if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') {
+          Write-Output '::error::zstd.dll links the dynamic CRT'
+          exit 1
+        }
 
-    - name: Release (Windows)
-      if: ${{ success() && startsWith(matrix.os, 'windows') }}
-      uses: softprops/action-gh-release@v3
-      with:
-        files: '**/build/zstd.dll'
-        prerelease: true
-        name: zstd-win-x64-${{ github.ref_name }}
-        tag_name: ${{ github.ref_name }}
-        fail_on_unmatched_files: true
-        token: ${{ secrets.RELEASER_TOKEN }}
-        body: |
-          Shared libraries of Zstandard ${{ github.ref_name }} for Windows x64
+    - name: Smoke test
+      shell: bash
+      env:
+        LIB: out/${{ matrix.lib }}
+      run: |
+        if [[ $RUNNER_OS == Windows ]]; then python=python; else python=python3; fi
+        "$python" .github/scripts/smoke_test.py "$LIB"
 
-    - name: Release (MacOS x64)
-      if: ${{ success() && startsWith(matrix.os, 'macos-12') }}
-      uses: softprops/action-gh-release@v3
+    - name: Upload
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        files: '**/libzstd.dylib'
-        prerelease: true
-        name: zstd-osx-x64-${{ github.ref_name }}
-        tag_name: ${{ github.ref_name }}
-        fail_on_unmatched_files: true
-        token: ${{ secrets.RELEASER_TOKEN }}
-        body: |
-          Shared libraries of Zstandard ${{ github.ref_name }} for MacOS x64
+        name: zstd-${{ matrix.rid }}
+        path: out/
+        if-no-files-found: error
 
-    - name: Release (MacOS ARM64)
-      if: ${{ success() && startsWith(matrix.os, 'macos-14') }}
-      uses: softprops/action-gh-release@v3
+  package:
+    name: Package
+    needs: [ setup, build ]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    env:
+      ZSTD_REF: ${{ needs.setup.outputs.version }}
+      HAS_VT_API_KEY: ${{ secrets.VT_API_KEY != '' }}
+    outputs:
+      virustotal: ${{ steps.virustotal.outputs.analysis }}
+    steps:
+
+    - name: Download
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        files: '**/libzstd.dylib'
-        prerelease: true
-        name: zstd-osx-arm64-${{ github.ref_name }}
-        tag_name: ${{ github.ref_name }}
-        fail_on_unmatched_files: true
-        token: ${{ secrets.RELEASER_TOKEN }}
-        body: |
-          Shared libraries of Zstandard ${{ github.ref_name }} for MacOS ARM64
+        pattern: zstd-*
+        path: staging
+
+    - name: Package
+      run: |
+        mkdir dist
+        for dir in staging/zstd-*; do
+          rid=${dir#staging/zstd-}
+          name="zstd-$ZSTD_REF-$rid"
+          chmod 0644 "$dir"/*
+          if [[ $rid == win-* ]]; then
+            (cd "$dir" && zip -q -X "$GITHUB_WORKSPACE/dist/$name.zip" *)
+          else
+            chmod 0755 "$dir"/libzstd.*
+            (cd "$dir" && tar --owner=0 --group=0 --numeric-owner -czf "$GITHUB_WORKSPACE/dist/$name.tar.gz" -- *)
+          fi
+        done
+        cd dist
+        for f in *.tar.gz; do echo "$f:"; tar -tvzf "$f"; done
+        for f in *.zip; do unzip -l "$f"; done
+        sha256sum -- * > SHA256SUMS
+        cat SHA256SUMS
+        { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: VirusTotal scan
+      id: virustotal
+      if: needs.setup.outputs.publish == 'true' && env.HAS_VT_API_KEY == 'true'
+      uses: crazy-max/ghaction-virustotal@936d8c5c00afe97d3d9a1af26d017cfdf26800a2 # v5.0.0
+      with:
+        vt_api_key: ${{ secrets.VT_API_KEY }}
+        request_rate: 4
+        files: |
+          dist/*.zip
+          dist/*.tar.gz
+
+    - name: VirusTotal scan skipped
+      if: needs.setup.outputs.publish == 'true' && env.HAS_VT_API_KEY != 'true'
+      run: echo "::warning::The VT_API_KEY secret isn't set, so the release won't link VirusTotal reports."
+
+    - name: Upload
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: dist
+        path: dist/
+        if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [ setup, package ]
+    if: needs.setup.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write      # create the release
+      id-token: write      # sign the provenance attestation
+      attestations: write  # store the provenance attestation
+    env:
+      ZSTD_REF: ${{ needs.setup.outputs.version }}
+      PRERELEASE: ${{ needs.setup.outputs.prerelease }}
+      VIRUSTOTAL: ${{ needs.package.outputs.virustotal }}
+    steps:
+
+    - name: Download
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: dist
+        path: dist
+
+    - name: Attest build provenance
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: |
+          dist/*.zip
+          dist/*.tar.gz
+
+    - name: Publish release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        {
+          echo "Shared libraries of [Zstandard $ZSTD_REF](https://github.com/$UPSTREAM_REPO/releases/tag/$ZSTD_REF)."
+          echo "Linux and macOS libraries are built from the upstream tag; Windows DLLs are built from the vcpkg \`zstd\` port of the same version."
+          echo
+          echo "Each archive contains the library and the zstd \`LICENSE\`; Windows archives also contain the PDB."
+          echo "See the [README](https://github.com/$GITHUB_REPOSITORY#readme) for the supported platforms."
+          echo
+          echo "Verify a download with \`sha256sum --check --ignore-missing SHA256SUMS\` and \`gh attestation verify <archive> --repo $GITHUB_REPOSITORY\`."
+          echo
+          echo "### VirusTotal"
+          echo
+          if [[ -n $VIRUSTOTAL ]]; then
+            IFS=',' read -ra reports <<< "$VIRUSTOTAL"
+            for report in "${reports[@]}"; do
+              file=${report%%=*}
+              echo "- [${file##*/}](${report#*=})"
+            done
+          else
+            echo "Not scanned."
+          fi
+        } > notes.md
+        cat notes.md
+        flags=(--verify-tag --draft --title "zstd-$ZSTD_REF" --notes-file notes.md)
+        if [[ $PRERELEASE == true ]]; then flags+=(--prerelease); fi
+        # Upload everything to a draft first, then publish, so the release never appears half-populated.
+        gh release create "$ZSTD_REF" dist/* --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+        gh release edit "$ZSTD_REF" --repo "$GITHUB_REPOSITORY" --draft=false
