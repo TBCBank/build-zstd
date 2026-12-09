@@ -64,7 +64,7 @@ sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify zstd-v1.6.0-linux-x64.tar.gz --repo 0xfeeddeadbeef/build-zstd
 ```
 
-Every archive has a [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations) that ties it to the workflow run that built it. When the `VT_API_KEY` secret is set, the release notes also link VirusTotal reports for every archive.
+Every archive has a [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations) that ties it to the workflow run that built it.
 
 ## Making a release
 
@@ -76,7 +76,7 @@ Every archive has a [build provenance attestation](https://docs.github.com/en/ac
    git push origin v1.6.0
    ```
 
-3. The [Build workflow](.github/workflows/build.yml) builds and tests all platforms, packages the archives, scans them with VirusTotal, attests them, and publishes a pre-release. Nothing is published unless every platform succeeds.
+3. The [Build workflow](.github/workflows/build.yml) builds and tests all platforms, packages the archives, attests them, and publishes a pre-release. Nothing is published unless every platform succeeds.
 
 If vcpkg hasn't caught up yet, the Windows builds fail with "vcpkg has no zstd X.Y.Z port yet". Once the port is available, re-run the failed run. If the run is more than 30 days old, run the workflow manually instead (see below).
 
@@ -102,8 +102,7 @@ The workflow also runs a dry run of the latest upstream release on the first day
 
 ### Repository settings
 
-- `VT_API_KEY` secret: a [VirusTotal API key](https://docs.virustotal.com/docs/please-give-me-an-api-key). If it's missing, releases are published without VirusTotal reports and the run shows a warning.
-- No other secrets are needed. Releases are created with the workflow's own `GITHUB_TOKEN`, and each job requests only the permissions it needs.
+- No secrets are needed. Releases are created with the workflow's own `GITHUB_TOKEN`, and each job requests only the permissions it needs.
 
 ## Building the Windows DLL locally
 

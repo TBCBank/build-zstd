@@ -238,9 +238,6 @@ jobs:
     permissions: {}
     env:
       ZSTD_REF: ${{ needs.setup.outputs.version }}
-      HAS_VT_API_KEY: ${{ secrets.VT_API_KEY != '' }}
-    outputs:
-      virustotal: ${{ steps.virustotal.outputs.analysis }}
     steps:
 
     - name: Download
@@ -270,21 +267,6 @@ jobs:
         cat SHA256SUMS
         { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-    - name: VirusTotal scan
-      id: virustotal
-      if: needs.setup.outputs.publish == 'true' && env.HAS_VT_API_KEY == 'true'
-      uses: crazy-max/ghaction-virustotal@936d8c5c00afe97d3d9a1af26d017cfdf26800a2 # v5.0.0
-      with:
-        vt_api_key: ${{ secrets.VT_API_KEY }}
-        request_rate: 4
-        files: |
-          dist/*.zip
-          dist/*.tar.gz
-
-    - name: VirusTotal scan skipped
-      if: needs.setup.outputs.publish == 'true' && env.HAS_VT_API_KEY != 'true'
-      run: echo "::warning::The VT_API_KEY secret isn't set, so the release won't link VirusTotal reports."
-
     - name: Upload
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -305,7 +287,6 @@ jobs:
     env:
       ZSTD_REF: ${{ needs.setup.outputs.version }}
       PRERELEASE: ${{ needs.setup.outputs.prerelease }}
-      VIRUSTOTAL: ${{ needs.package.outputs.virustotal }}
     steps:
 
     - name: Download
@@ -333,18 +314,6 @@ jobs:
           echo "See the [README](https://github.com/$GITHUB_REPOSITORY#readme) for the supported platforms."
           echo
           echo "Verify a download with \`sha256sum --check --ignore-missing SHA256SUMS\` and \`gh attestation verify <archive> --repo $GITHUB_REPOSITORY\`."
-          echo
-          echo "### VirusTotal"
-          echo
-          if [[ -n $VIRUSTOTAL ]]; then
-            IFS=',' read -ra reports <<< "$VIRUSTOTAL"
-            for report in "${reports[@]}"; do
-              file=${report%%=*}
-              echo "- [${file##*/}](${report#*=})"
-            done
-          else
-            echo "Not scanned."
-          fi
         } > notes.md
         cat notes.md
         flags=(--verify-tag --draft --title "zstd-$ZSTD_REF" --notes-file notes.md)
